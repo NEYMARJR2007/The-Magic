@@ -7,8 +7,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     PRODUCT_BUNDLE_IDENTIFIER: com.magicconch.hebrew.app
-    MARKETING_VERSION: "12.0"
-    CURRENT_PROJECT_VERSION: "12"
+    MARKETING_VERSION: "13.0"
+    CURRENT_PROJECT_VERSION: "13"
     GENERATE_INFOPLIST_FILE: YES
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
@@ -30,3 +30,23 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGN_IDENTITY: ""
         DEVELOPMENT_TEAM: ""
+    postBuildScripts:
+      - name: Compile and Inject AppIcon
+        script: |
+          APP_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          PLIST_PATH="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+          PARTIAL_PLIST="${DERIVED_FILE_DIR}/assetcatalog_icon_info.plist"
+          XCASSETS="${SRCROOT}/MagicConch/Assets.xcassets"
+          if [ -d "${XCASSETS}" ]; then
+            xcrun actool "${XCASSETS}" \
+              --compile "${APP_DIR}" \
+              --platform iphoneos \
+              --minimum-deployment-target 16.0 \
+              --app-icon AppIcon \
+              --output-partial-info-plist "${PARTIAL_PLIST}"
+            if [ -f "${PARTIAL_PLIST}" ] && [ -f "${PLIST_PATH}" ]; then
+              /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons" "${PLIST_PATH}" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons~ipad" "${PLIST_PATH}" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Merge ${PARTIAL_PLIST}" "${PLIST_PATH}"
+            fi
+          fi

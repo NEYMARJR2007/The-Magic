@@ -7,6 +7,7 @@ struct MagicConchAnswer {
     let spriteName: String
     let audioFileName: String
     let yCenterRef: CGFloat
+    let displayDuration: TimeInterval
 }
 
 enum AssetStore {
@@ -49,6 +50,10 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
     private var activeVoicePlayer: AVAudioPlayer?
     private let speechSynthesizer = AVSpeechSynthesizer()
 
+    private let normalBgVolume: Float = 0.26
+    private let duckedBgVolume: Float = 0.12
+    private var bgFadeTimer: Timer?
+
     private var didStartIntro = false
     private var isPlayingIntro = false
     private var shouldPlayBg = false
@@ -75,7 +80,6 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        // שימוש ב-.playback נקי ללא .mixWithOthers מונע המרת תדר דגימה שגורמת לצרידות ועיוות בסאונד
         try? session.setCategory(.playback, mode: .default, options: [])
         try? session.setActive(true)
     }
@@ -84,7 +88,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
         if let bgURL = findAudioURL(named: "bg_music"),
            let player = try? AVAudioPlayer(contentsOf: bgURL) {
             player.numberOfLoops = -1
-            player.volume = 0.72
+            player.volume = normalBgVolume
             player.prepareToPlay()
             bgPlayer = player
         }
@@ -101,6 +105,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
         for name in voiceNames {
             if let url = findAudioURL(named: name),
                let player = try? AVAudioPlayer(contentsOf: url) {
+                player.delegate = self
                 player.volume = 1.0
                 player.prepareToPlay()
                 voicePlayers[name] = player
@@ -144,7 +149,34 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
         shouldPlayBg = true
         guard let bg = bgPlayer else { return }
         if !bg.isPlaying {
+            bg.volume = normalBgVolume
             bg.play()
+        }
+    }
+
+    private func setBackgroundVolume(target: Float, duration: TimeInterval) {
+        bgFadeTimer?.invalidate()
+        guard let bg = bgPlayer else { return }
+        let startVol = bg.volume
+        if duration <= 0.02 || abs(target - startVol) < 0.005 {
+            bg.volume = target
+            return
+        }
+        let steps = 12
+        let interval = duration / Double(steps)
+        var currentStep = 0
+        bgFadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self, weak bg] timer in
+            guard let self = self, let bg = bg else {
+                timer.invalidate()
+                return
+            }
+            currentStep += 1
+            let progress = Float(min(currentStep, steps)) / Float(steps)
+            bg.volume = startVol + (target - startVol) * progress
+            if currentStep >= steps {
+                timer.invalidate()
+                self.bgFadeTimer = nil
+            }
         }
     }
 
@@ -154,13 +186,19 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             introPlayer?.stop()
         }
         ensureBackgroundMusicPlaying()
+        setBackgroundVolume(target: duckedBgVolume, duration: 0.08)
 
         if let player = voicePlayers[answer.audioFileName] {
-            if activeVoicePlayer !== player {
-                activeVoicePlayer?.stop()
+            if let prev = activeVoicePlayer, prev !== player, prev.isPlaying {
+                prev.stop()
+                prev.currentTime = 0
+            }
+            if player.isPlaying {
+                player.stop()
             }
             activeVoicePlayer = player
             player.currentTime = 0
+            player.prepareToPlay()
             player.play()
         } else {
             speechSynthesizer.stopSpeaking(at: .immediate)
@@ -168,6 +206,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             utterance.voice = AVSpeechSynthesisVoice(language: "he-IL")
             utterance.rate = 0.45
             speechSynthesizer.speak(utterance)
+            setBackgroundVolume(target: normalBgVolume, duration: 0.35)
         }
     }
 
@@ -176,6 +215,9 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             if self.isPlayingIntro {
                 self.isPlayingIntro = false
                 self.ensureBackgroundMusicPlaying()
+            } else if player === self.activeVoicePlayer {
+                self.activeVoicePlayer = nil
+                self.setBackgroundVolume(target: self.normalBgVolume, duration: 0.35)
             }
         }
     }
@@ -197,12 +239,12 @@ final class ConchStageViewController: UIViewController {
     private let refH: CGFloat = 2340.0
 
     private let answers: [MagicConchAnswer] = [
-        MagicConchAnswer(text: "כן", spriteName: "ans_yes", audioFileName: "yes", yCenterRef: 1850.0),
-        MagicConchAnswer(text: "לא....", spriteName: "ans_no_long", audioFileName: "no_long", yCenterRef: 1836.0),
-        MagicConchAnswer(text: "לא!", spriteName: "ans_no_sharp", audioFileName: "no_sharp", yCenterRef: 1836.0),
-        MagicConchAnswer(text: "לא.", spriteName: "ans_no", audioFileName: "no", yCenterRef: 1850.0),
-        MagicConchAnswer(text: "אני לא חושבת", spriteName: "ans_i_dont_think_so", audioFileName: "i_dont_think_so", yCenterRef: 1838.0),
-        MagicConchAnswer(text: "אולי יום אחד", spriteName: "ans_maybe_someday", audioFileName: "maybe_someday", yCenterRef: 1838.0)
+        MagicConchAnswer(text: "כן", spriteName: "ans_yes", audioFileName: "yes", yCenterRef: 1850.0, displayDuration: 0.90),
+        MagicConchAnswer(text: "לא....", spriteName: "ans_no_long", audioFileName: "no_long", yCenterRef: 1836.0, displayDuration: 1.45),
+        MagicConchAnswer(text: "לא!", spriteName: "ans_no_sharp", audioFileName: "no_sharp", yCenterRef: 1836.0, displayDuration: 1.15),
+        MagicConchAnswer(text: "לא.", spriteName: "ans_no", audioFileName: "no", yCenterRef: 1850.0, displayDuration: 1.10),
+        MagicConchAnswer(text: "אני לא חושבת", spriteName: "ans_i_dont_think_so", audioFileName: "i_dont_think_so", yCenterRef: 1838.0, displayDuration: 1.75),
+        MagicConchAnswer(text: "אולי יום אחד", spriteName: "ans_maybe_someday", audioFileName: "maybe_someday", yCenterRef: 1838.0, displayDuration: 1.30)
     ]
 
     private let bgImageView = UIImageView()
@@ -222,6 +264,7 @@ final class ConchStageViewController: UIViewController {
     private var ringEdgeRadius: CGFloat = 43.0
     private var isDraggingRing = false
     private var dragStartRingCenter: CGPoint = .zero
+    private var maxPullDistanceDuringGesture: CGFloat = 0.0
     private var displayLink: CADisplayLink?
     private var answerToken = UUID()
 
@@ -232,14 +275,12 @@ final class ConchStageViewController: UIViewController {
         view.backgroundColor = UIColor(red: 0.14, green: 0.52, blue: 0.80, alpha: 1.0)
         view.isMultipleTouchEnabled = false
 
-        // 1. רקע קבוע ואטום
         bgImageView.image = AssetStore.bgClean
         bgImageView.contentMode = .scaleAspectFill
         bgImageView.clipsToBounds = true
         bgImageView.isOpaque = true
         view.addSubview(bgImageView)
 
-        // 2. שכבות החוט מאחורי הקונכייה
         stringOutlineLayer.strokeColor = UIColor(red: 0.24, green: 0.14, blue: 0.16, alpha: 1.0).cgColor
         stringOutlineLayer.fillColor = UIColor.clear.cgColor
         stringOutlineLayer.lineCap = .round
@@ -250,18 +291,15 @@ final class ConchStageViewController: UIViewController {
         stringFillLayer.lineCap = .round
         view.layer.addSublayer(stringFillLayer)
 
-        // 3. קונכיית הקסם
         conchImageView.image = AssetStore.conchShell
         conchImageView.contentMode = .scaleToFill
         conchImageView.isUserInteractionEnabled = false
         view.addSubview(conchImageView)
 
-        // 4. קשתות גלי קול בזמן הדיבור
         rippleContainer.isUserInteractionEnabled = false
         rippleContainer.alpha = 0.0
         view.addSubview(rippleContainer)
 
-        // 5. טבעת המשיכה (אזור מגע רחב + גרפיקה חלקה)
         ringHitContainer.backgroundColor = .clear
         ringHitContainer.isUserInteractionEnabled = true
         view.addSubview(ringHitContainer)
@@ -275,7 +313,9 @@ final class ConchStageViewController: UIViewController {
         pan.maximumNumberOfTouches = 1
         ringHitContainer.addGestureRecognizer(pan)
 
-        // 6. תמונת תשובת הקונכייה
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleRingTap(_:)))
+        ringHitContainer.addGestureRecognizer(tap)
+
         answerImageView.contentMode = .scaleToFill
         answerImageView.alpha = 0.0
         answerImageView.isUserInteractionEnabled = false
@@ -314,7 +354,7 @@ final class ConchStageViewController: UIViewController {
         stringFillLayer.lineWidth = 10.5 * scale
 
         let ringDiameter = 104.0 * scale
-        let hitDiameter = max(168.0 * scale, 96.0)
+        let hitDiameter = max(180.0 * scale, 104.0)
         ringHitContainer.bounds = CGRect(x: 0, y: 0, width: hitDiameter, height: hitDiameter)
         ringImageView.bounds = CGRect(x: 0, y: 0, width: ringDiameter, height: ringDiameter)
         ringImageView.center = CGPoint(x: hitDiameter / 2.0, y: hitDiameter / 2.0)
@@ -378,8 +418,36 @@ final class ConchStageViewController: UIViewController {
         CATransaction.commit()
     }
 
+    @objc private func handleRingTap(_ tap: UITapGestureRecognizer) {
+        guard tap.state == .ended else { return }
+        let quickPullTarget = CGPoint(
+            x: restingRingCenter.x + 26.0 * currentScale,
+            y: restingRingCenter.y - 34.0 * currentScale
+        )
+        stopSpringDisplayLink()
+        ringHitContainer.layer.removeAllAnimations()
+        ringHitContainer.center = quickPullTarget
+        updateStringPath(toRingCenter: quickPullTarget)
+
+        startSpringDisplayLink()
+        UIView.animate(
+            withDuration: 0.34,
+            delay: 0.0,
+            usingSpringWithDamping: 0.64,
+            initialSpringVelocity: 1.0,
+            options: [.allowUserInteraction, .beginFromCurrentState]
+        ) {
+            self.ringHitContainer.center = self.restingRingCenter
+        } completion: { _ in
+            self.stopSpringDisplayLink()
+            self.ringHitContainer.center = self.restingRingCenter
+            self.updateStringPath(toRingCenter: self.restingRingCenter)
+        }
+
+        triggerConchResponse()
+    }
+
     @objc private func handleRingPan(_ pan: UIPanGestureRecognizer) {
-        // מדידת הגרירה במערכת הצירים הקבועה של המסך הראשי (self.view) מונעת לחלוטין קפיצות!
         let translation = pan.translation(in: view)
 
         switch pan.state {
@@ -388,6 +456,7 @@ final class ConchStageViewController: UIViewController {
             ringHitContainer.layer.removeAllAnimations()
             isDraggingRing = true
             dragStartRingCenter = ringHitContainer.center
+            maxPullDistanceDuringGesture = 0.0
 
         case .changed:
             let newCenter = CGPoint(
@@ -397,17 +466,23 @@ final class ConchStageViewController: UIViewController {
             ringHitContainer.center = newCenter
             updateStringPath(toRingCenter: newCenter)
 
+            let dist = hypot(newCenter.x - restingRingCenter.x, newCenter.y - restingRingCenter.y)
+            if dist > maxPullDistanceDuringGesture {
+                maxPullDistanceDuringGesture = dist
+            }
+
         case .ended, .cancelled, .failed:
             isDraggingRing = false
             let currentCenter = ringHitContainer.center
-            let pullDistance = hypot(
+            let releaseDistance = hypot(
                 currentCenter.x - restingRingCenter.x,
                 currentCenter.y - restingRingCenter.y
             )
+            let effectivePull = max(releaseDistance, maxPullDistanceDuringGesture)
 
             startSpringDisplayLink()
             UIView.animate(
-                withDuration: 0.38,
+                withDuration: 0.36,
                 delay: 0.0,
                 usingSpringWithDamping: 0.64,
                 initialSpringVelocity: 1.0,
@@ -420,7 +495,7 @@ final class ConchStageViewController: UIViewController {
                 self.updateStringPath(toRingCenter: self.restingRingCenter)
             }
 
-            if pullDistance > 24.0 {
+            if effectivePull >= 8.0 {
                 triggerConchResponse()
             }
 
@@ -464,7 +539,7 @@ final class ConchStageViewController: UIViewController {
 
         audioManager.playConchAnswer(chosen)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
             guard let self = self, self.answerToken == token else { return }
             if let sprite = AssetStore.sprite(named: chosen.spriteName) {
                 self.answerImageView.image = sprite
@@ -475,16 +550,16 @@ final class ConchStageViewController: UIViewController {
                     height: sprite.size.height * self.currentScale
                 )
                 self.answerImageView.center = self.mappedPoint(rx: 540.0, ry: chosen.yCenterRef)
-                self.answerImageView.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
+                self.answerImageView.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
 
-                UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut]) {
+                UIView.animate(withDuration: 0.10, delay: 0, options: [.curveEaseOut]) {
                     self.answerImageView.alpha = 1.0
                     self.answerImageView.transform = .identity
                 }
             }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + chosen.displayDuration) { [weak self] in
             guard let self = self, self.answerToken == token else { return }
             UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut]) {
                 self.answerImageView.alpha = 0.0
