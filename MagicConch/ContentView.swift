@@ -51,15 +51,30 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
     private var activeVoicePlayer: AVAudioPlayer?
     private let speechSynthesizer = AVSpeechSynthesizer()
 
-    private let steadyBgVolume: Float = 0.22
+    private let normalBgVolume: Float = 0.25
+    private let duckedBgVolume: Float = 0.11
     private var didStartIntro = false
     private var isPlayingIntro = false
-    private var shouldPlayBg = false
+    private var shouldPlayBgWhenActive = false
 
     override init() {
         super.init()
         configureAudioSession()
         preloadPlayers()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
 
         NotificationCenter.default.addObserver(
             self,
@@ -78,7 +93,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setCategory(.ambient, mode: .default, options: [])
         try? session.setActive(true)
     }
 
@@ -86,7 +101,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
         if let bgURL = findAudioURL(named: "bg_music"),
            let player = try? AVAudioPlayer(contentsOf: bgURL) {
             player.numberOfLoops = -1
-            player.volume = steadyBgVolume
+            player.volume = normalBgVolume
             player.prepareToPlay()
             bgPlayer = player
         }
@@ -119,9 +134,36 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
         }
     }
 
+    @objc private func handleAppWillResignActive() {
+        pauseAllAudioForBackground()
+    }
+
+    @objc private func handleAppDidEnterBackground() {
+        pauseAllAudioForBackground()
+    }
+
+    private func pauseAllAudioForBackground() {
+        if isPlayingIntro {
+            isPlayingIntro = false
+            introPlayer?.stop()
+            shouldPlayBgWhenActive = true
+        }
+        if let bg = bgPlayer, bg.isPlaying {
+            bg.pause()
+        }
+        if let active = activeVoicePlayer, active.isPlaying {
+            active.stop()
+            active.currentTime = 0
+            active.prepareToPlay()
+            activeVoicePlayer = nil
+        }
+        speechSynthesizer.stopSpeaking(at: .immediate)
+    }
+
     @objc private func handleAppDidBecomeActive() {
-        if shouldPlayBg {
-            try? AVAudioSession.sharedInstance().setActive(true)
+        guard UIApplication.shared.applicationState == .active else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if shouldPlayBgWhenActive && !isPlayingIntro {
             ensureBackgroundMusicPlaying()
         }
     }
@@ -132,31 +174,35 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
               let type = AVAudioSession.InterruptionType(rawValue: typeVal) else {
             return
         }
-        if type == .ended, shouldPlayBg {
+        if type == .began {
+            pauseAllAudioForBackground()
+        } else if type == .ended, UIApplication.shared.applicationState == .active, shouldPlayBgWhenActive {
             try? AVAudioSession.sharedInstance().setActive(true)
             ensureBackgroundMusicPlaying()
         }
     }
 
-    func playIntroAndMusic() {
+    func playIntroThenMusic() {
         guard !didStartIntro else { return }
         didStartIntro = true
+        shouldPlayBgWhenActive = true
 
-        // Start gentle background music immediately from launch just like the Android original
-        ensureBackgroundMusicPlaying()
-
+        // Play SpongeBob's opening question cleanly first, then start background music right after
         if let intro = introPlayer {
             isPlayingIntro = true
             intro.currentTime = 0
             intro.play()
+        } else {
+            ensureBackgroundMusicPlaying()
         }
     }
 
     func ensureBackgroundMusicPlaying() {
-        shouldPlayBg = true
+        shouldPlayBgWhenActive = true
+        guard UIApplication.shared.applicationState == .active else { return }
         guard let bg = bgPlayer else { return }
-        bg.volume = steadyBgVolume
         if !bg.isPlaying {
+            bg.volume = (activeVoicePlayer != nil) ? duckedBgVolume : normalBgVolume
             bg.play()
         }
     }
@@ -166,7 +212,9 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             isPlayingIntro = false
             introPlayer?.stop()
         }
+        shouldPlayBgWhenActive = true
         ensureBackgroundMusicPlaying()
+        bgPlayer?.volume = duckedBgVolume
 
         if let pool = voicePools[answer.audioFileName], !pool.isEmpty {
             let idx = voicePoolIndex[answer.audioFileName] ?? 0
@@ -188,6 +236,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             utterance.voice = AVSpeechSynthesisVoice(language: "he-IL")
             utterance.rate = 0.45
             speechSynthesizer.speak(utterance)
+            bgPlayer?.volume = normalBgVolume
         }
     }
 
@@ -201,6 +250,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
                 player.prepareToPlay()
                 if player === self.activeVoicePlayer {
                     self.activeVoicePlayer = nil
+                    self.bgPlayer?.volume = self.normalBgVolume
                 }
             }
         }
@@ -222,21 +272,24 @@ final class ConchStageViewController: UIViewController {
     private let refW: CGFloat = 1080.0
     private let refH: CGFloat = 2340.0
 
-    // Display durations matched to full voice line lengths + smooth fade-out like Android
     private let answers: [MagicConchAnswer] = [
-        MagicConchAnswer(text: "כן", spriteName: "ans_yes", audioFileName: "yes", yCenterRef: 1850.0, displayDuration: 1.35),
-        MagicConchAnswer(text: "לא....", spriteName: "ans_no_long", audioFileName: "no_long", yCenterRef: 1836.0, displayDuration: 1.75),
-        MagicConchAnswer(text: "לא!", spriteName: "ans_no_sharp", audioFileName: "no_sharp", yCenterRef: 1836.0, displayDuration: 1.40),
-        MagicConchAnswer(text: "לא.", spriteName: "ans_no", audioFileName: "no", yCenterRef: 1850.0, displayDuration: 1.35),
-        MagicConchAnswer(text: "אני לא חושבת", spriteName: "ans_i_dont_think_so", audioFileName: "i_dont_think_so", yCenterRef: 1838.0, displayDuration: 2.55),
-        MagicConchAnswer(text: "אולי יום אחד", spriteName: "ans_maybe_someday", audioFileName: "maybe_someday", yCenterRef: 1838.0, displayDuration: 1.75)
+        MagicConchAnswer(text: "כן", spriteName: "ans_yes", audioFileName: "yes", yCenterRef: 1850.0, displayDuration: 1.25),
+        MagicConchAnswer(text: "לא....", spriteName: "ans_no_long", audioFileName: "no_long", yCenterRef: 1836.0, displayDuration: 1.60),
+        MagicConchAnswer(text: "לא!", spriteName: "ans_no_sharp", audioFileName: "no_sharp", yCenterRef: 1836.0, displayDuration: 1.30),
+        MagicConchAnswer(text: "לא.", spriteName: "ans_no", audioFileName: "no", yCenterRef: 1850.0, displayDuration: 1.25),
+        MagicConchAnswer(text: "אני לא חושבת", spriteName: "ans_i_dont_think_so", audioFileName: "i_dont_think_so", yCenterRef: 1838.0, displayDuration: 2.25),
+        MagicConchAnswer(text: "אולי יום אחד", spriteName: "ans_maybe_someday", audioFileName: "maybe_someday", yCenterRef: 1838.0, displayDuration: 1.50)
     ]
 
+    private var shuffleBag: [Int] = []
+    private var lastAnswerIndex: Int = -1
+
     private let bgImageView = UIImageView()
-    private let stringOutlineLayer = CAShapeLayer()
-    private let stringFillLayer = CAShapeLayer()
     private let conchImageView = UIImageView()
     private let rippleContainer = UIView()
+    private let stringOverlayView = UIView()
+    private let stringOutlineLayer = CAShapeLayer()
+    private let stringFillLayer = CAShapeLayer()
     private let ringImageView = UIImageView()
     private let answerImageView = UIImageView()
 
@@ -246,8 +299,9 @@ final class ConchStageViewController: UIViewController {
     private var anchorPoint: CGPoint = .zero
     private var restingRingCenter: CGPoint = .zero
     private var ringEdgeRadius: CGFloat = 43.0
+    private var maxStringPullRadius: CGFloat = 360.0
+    private let restingRingAngle: CGFloat = -0.30
 
-    // Zero-latency direct touch tracking (no UIPanGestureRecognizer lag or swallowed fast pulls!)
     private var activeTouch: UITouch?
     private var touchGrabOffset: CGVector = .zero
     private var maxPullDistanceDuringTouch: CGFloat = 0.0
@@ -262,6 +316,7 @@ final class ConchStageViewController: UIViewController {
         view.backgroundColor = UIColor(red: 0.14, green: 0.52, blue: 0.80, alpha: 1.0)
         view.isMultipleTouchEnabled = false
 
+        // 1. Underwater background
         bgImageView.image = AssetStore.bgClean
         bgImageView.contentMode = .scaleAspectFill
         bgImageView.clipsToBounds = true
@@ -269,31 +324,39 @@ final class ConchStageViewController: UIViewController {
         bgImageView.isUserInteractionEnabled = false
         view.addSubview(bgImageView)
 
-        stringOutlineLayer.strokeColor = UIColor(red: 0.24, green: 0.14, blue: 0.16, alpha: 1.0).cgColor
-        stringOutlineLayer.fillColor = UIColor.clear.cgColor
-        stringOutlineLayer.lineCap = .round
-        view.layer.addSublayer(stringOutlineLayer)
-
-        stringFillLayer.strokeColor = UIColor(red: 0.94, green: 0.73, blue: 0.78, alpha: 1.0).cgColor
-        stringFillLayer.fillColor = UIColor.clear.cgColor
-        stringFillLayer.lineCap = .round
-        view.layer.addSublayer(stringFillLayer)
-
+        // 2. Magic Conch shell
         conchImageView.image = AssetStore.conchShell
         conchImageView.contentMode = .scaleToFill
         conchImageView.isUserInteractionEnabled = false
         view.addSubview(conchImageView)
 
-        // Ripples next to the string hole are visible at idle just like the Android original
+        // 3. Sound-wave ripples next to the hole
         rippleContainer.isUserInteractionEnabled = false
         rippleContainer.alpha = 0.88
         view.addSubview(rippleContainer)
 
+        // 4. String overlay ABOVE the conch shell so the string never hides behind the shell!
+        stringOverlayView.backgroundColor = .clear
+        stringOverlayView.isUserInteractionEnabled = false
+        view.addSubview(stringOverlayView)
+
+        stringOutlineLayer.strokeColor = UIColor(red: 0.24, green: 0.14, blue: 0.16, alpha: 1.0).cgColor
+        stringOutlineLayer.fillColor = UIColor.clear.cgColor
+        stringOutlineLayer.lineCap = .round
+        stringOverlayView.layer.addSublayer(stringOutlineLayer)
+
+        stringFillLayer.strokeColor = UIColor(red: 0.94, green: 0.73, blue: 0.78, alpha: 1.0).cgColor
+        stringFillLayer.fillColor = UIColor.clear.cgColor
+        stringFillLayer.lineCap = .round
+        stringOverlayView.layer.addSublayer(stringFillLayer)
+
+        // 5. Pull ring ON TOP of the string
         ringImageView.image = AssetStore.pullRing
         ringImageView.contentMode = .scaleToFill
         ringImageView.isUserInteractionEnabled = false
         view.addSubview(ringImageView)
 
+        // 6. Yellow Hebrew answer text
         answerImageView.contentMode = .scaleToFill
         answerImageView.alpha = 0.0
         answerImageView.isUserInteractionEnabled = false
@@ -302,7 +365,7 @@ final class ConchStageViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        audioManager.playIntroAndMusic()
+        audioManager.playIntroThenMusic()
     }
 
     override func viewDidLayoutSubviews() {
@@ -311,6 +374,7 @@ final class ConchStageViewController: UIViewController {
         guard bounds.width > 0, bounds.height > 0 else { return }
 
         bgImageView.frame = bounds
+        stringOverlayView.frame = bounds
 
         let scale = max(bounds.width / refW, bounds.height / refH)
         let offsetX = (bounds.width - refW * scale) / 2.0
@@ -327,6 +391,7 @@ final class ConchStageViewController: UIViewController {
         anchorPoint = mappedPoint(rx: 548.0, ry: 1047.0)
         restingRingCenter = mappedPoint(rx: 572.0, ry: 972.0)
         ringEdgeRadius = 43.0 * scale
+        maxStringPullRadius = 365.0 * scale
 
         stringOutlineLayer.lineWidth = 16.0 * scale
         stringFillLayer.lineWidth = 10.5 * scale
@@ -336,6 +401,7 @@ final class ConchStageViewController: UIViewController {
 
         if activeTouch == nil && displayLink == nil {
             ringImageView.center = restingRingCenter
+            ringImageView.transform = CGAffineTransform(rotationAngle: restingRingAngle)
             updateStringPath(toRingCenter: restingRingCenter)
         }
 
@@ -393,7 +459,35 @@ final class ConchStageViewController: UIViewController {
         CATransaction.commit()
     }
 
-    // MARK: - Direct Zero-Latency Touch Handling
+    private func clampedRingCenter(from rawCenter: CGPoint) -> CGPoint {
+        var dx = rawCenter.x - anchorPoint.x
+        var dy = rawCenter.y - anchorPoint.y
+        let dist = hypot(dx, dy)
+        if dist > maxStringPullRadius && dist > 0.001 {
+            let scaleBack = maxStringPullRadius / dist
+            dx *= scaleBack
+            dy *= scaleBack
+        }
+        var pt = CGPoint(x: anchorPoint.x + dx, y: anchorPoint.y + dy)
+        let marginX: CGFloat = 46.0 * currentScale
+        let minY: CGFloat = currentOffsetY + 340.0 * currentScale
+        let maxY: CGFloat = currentOffsetY + 1690.0 * currentScale
+        pt.x = min(max(pt.x, marginX), view.bounds.width - marginX)
+        pt.y = min(max(pt.y, minY), maxY)
+        return pt
+    }
+
+    private func angleForRing(at center: CGPoint) -> CGFloat {
+        let dx = center.x - anchorPoint.x
+        let dy = center.y - anchorPoint.y
+        let dist = hypot(dx, dy)
+        if dist < 12.0 * currentScale {
+            return restingRingAngle
+        }
+        return atan2(dy, dx) + (.pi / 2.0)
+    }
+
+    // MARK: - Direct Touch Handling
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard activeTouch == nil, let touch = touches.first else { return }
@@ -403,12 +497,17 @@ final class ConchStageViewController: UIViewController {
         let distToVisual = hypot(loc.x - currentVisualCenter.x, loc.y - currentVisualCenter.y)
         let distToRest = hypot(loc.x - restingRingCenter.x, loc.y - restingRingCenter.y)
 
-        // Generous 105pt grab radius so rapid touches or slight offsets always catch the ring immediately
         guard min(distToVisual, distToRest) <= 105.0 else { return }
+
+        // Immediately clear any lingering previous subtitle as soon as the user grabs the ring again
+        answerToken = UUID()
+        answerImageView.layer.removeAllAnimations()
+        answerImageView.alpha = 0.0
 
         stopSpringDisplayLink()
         ringImageView.layer.removeAllAnimations()
         ringImageView.center = currentVisualCenter
+        ringImageView.transform = CGAffineTransform(rotationAngle: angleForRing(at: currentVisualCenter))
 
         activeTouch = touch
         touchGrabOffset = CGVector(dx: currentVisualCenter.x - loc.x, dy: currentVisualCenter.y - loc.y)
@@ -426,18 +525,13 @@ final class ConchStageViewController: UIViewController {
             x: loc.x + touchGrabOffset.dx,
             y: loc.y + touchGrabOffset.dy
         )
+        let boundedCenter = clampedRingCenter(from: rawCenter)
 
-        // Clamp within screen margins so the ring stays visible and never gets lost off-screen
-        let margin: CGFloat = 28.0
-        let clampedCenter = CGPoint(
-            x: min(max(rawCenter.x, margin), view.bounds.width - margin),
-            y: min(max(rawCenter.y, margin + 24.0), view.bounds.height - margin)
-        )
+        ringImageView.center = boundedCenter
+        ringImageView.transform = CGAffineTransform(rotationAngle: angleForRing(at: boundedCenter))
+        updateStringPath(toRingCenter: boundedCenter)
 
-        ringImageView.center = clampedCenter
-        updateStringPath(toRingCenter: clampedCenter)
-
-        let pullDist = hypot(clampedCenter.x - restingRingCenter.x, clampedCenter.y - restingRingCenter.y)
+        let pullDist = hypot(boundedCenter.x - restingRingCenter.x, boundedCenter.y - restingRingCenter.y)
         if pullDist > maxPullDistanceDuringTouch {
             maxPullDistanceDuringTouch = pullDist
         }
@@ -459,13 +553,13 @@ final class ConchStageViewController: UIViewController {
         let releaseDist = hypot(releaseCenter.x - restingRingCenter.x, releaseCenter.y - restingRingCenter.y)
         let effectivePull = max(releaseDist, maxPullDistanceDuringTouch)
 
-        // If the user tapped the ring quickly (< 8pt drag), do a crisp quick-pull animation and still answer!
         if !cancelled && effectivePull < 8.0 {
             let quickPullTarget = CGPoint(
                 x: restingRingCenter.x + 28.0 * currentScale,
                 y: restingRingCenter.y - 36.0 * currentScale
             )
             ringImageView.center = quickPullTarget
+            ringImageView.transform = CGAffineTransform(rotationAngle: angleForRing(at: quickPullTarget))
             updateStringPath(toRingCenter: quickPullTarget)
         }
 
@@ -490,10 +584,12 @@ final class ConchStageViewController: UIViewController {
             options: [.beginFromCurrentState]
         ) {
             self.ringImageView.center = self.restingRingCenter
+            self.ringImageView.transform = CGAffineTransform(rotationAngle: self.restingRingAngle)
         } completion: { _ in
             if self.activeTouch == nil {
                 self.stopSpringDisplayLink()
                 self.ringImageView.center = self.restingRingCenter
+                self.ringImageView.transform = CGAffineTransform(rotationAngle: self.restingRingAngle)
                 self.updateStringPath(toRingCenter: self.restingRingCenter)
             }
         }
@@ -517,11 +613,24 @@ final class ConchStageViewController: UIViewController {
         }
     }
 
+    private func nextBalancedAnswer() -> MagicConchAnswer {
+        if shuffleBag.isEmpty {
+            var indices = Array(0..<answers.count)
+            indices.shuffle()
+            if indices.first == lastAnswerIndex && indices.count > 1 {
+                indices.swapAt(0, indices.count - 1)
+            }
+            shuffleBag = indices
+        }
+        let nextIdx = shuffleBag.removeFirst()
+        lastAnswerIndex = nextIdx
+        return answers[nextIdx]
+    }
+
     private func triggerConchResponse() {
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
 
-        // Pulse the sound-wave ripples next to the hole
         rippleContainer.layer.removeAllAnimations()
         rippleContainer.transform = CGAffineTransform(scaleX: 1.18, y: 1.18)
         rippleContainer.alpha = 1.0
@@ -532,7 +641,7 @@ final class ConchStageViewController: UIViewController {
 
         spawnBubbles()
 
-        let chosen = answers.randomElement()!
+        let chosen = nextBalancedAnswer()
         let token = UUID()
         answerToken = token
 
@@ -558,10 +667,9 @@ final class ConchStageViewController: UIViewController {
             }
         }
 
-        // Smooth fade-out after the full voice line completes, matching Android
         DispatchQueue.main.asyncAfter(deadline: .now() + chosen.displayDuration) { [weak self] in
             guard let self = self, self.answerToken == token else { return }
-            UIView.animate(withDuration: 0.38, delay: 0, options: [.curveEaseInOut]) {
+            UIView.animate(withDuration: 0.35, delay: 0, options: [.curveEaseInOut]) {
                 self.answerImageView.alpha = 0.0
             }
         }
