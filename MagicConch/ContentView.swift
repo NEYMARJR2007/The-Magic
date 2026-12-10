@@ -46,14 +46,12 @@ enum AssetStore {
 final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
     private var bgPlayer: AVAudioPlayer?
     private var introPlayer: AVAudioPlayer?
-    private var voicePlayers: [String: AVAudioPlayer] = [:]
+    private var voicePools: [String: [AVAudioPlayer]] = [:]
+    private var voicePoolIndex: [String: Int] = [:]
     private var activeVoicePlayer: AVAudioPlayer?
     private let speechSynthesizer = AVSpeechSynthesizer()
 
-    private let normalBgVolume: Float = 0.26
-    private let duckedBgVolume: Float = 0.12
-    private var bgFadeTimer: Timer?
-
+    private let steadyBgVolume: Float = 0.28
     private var didStartIntro = false
     private var isPlayingIntro = false
     private var shouldPlayBg = false
@@ -88,7 +86,7 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
         if let bgURL = findAudioURL(named: "bg_music"),
            let player = try? AVAudioPlayer(contentsOf: bgURL) {
             player.numberOfLoops = -1
-            player.volume = normalBgVolume
+            player.volume = steadyBgVolume
             player.prepareToPlay()
             bgPlayer = player
         }
@@ -103,12 +101,20 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
 
         let voiceNames = ["yes", "no_long", "no_sharp", "no", "i_dont_think_so", "maybe_someday"]
         for name in voiceNames {
-            if let url = findAudioURL(named: name),
-               let player = try? AVAudioPlayer(contentsOf: url) {
-                player.delegate = self
-                player.volume = 1.0
-                player.prepareToPlay()
-                voicePlayers[name] = player
+            if let url = findAudioURL(named: name) {
+                var pool: [AVAudioPlayer] = []
+                for _ in 0..<2 {
+                    if let player = try? AVAudioPlayer(contentsOf: url) {
+                        player.delegate = self
+                        player.volume = 1.0
+                        player.prepareToPlay()
+                        pool.append(player)
+                    }
+                }
+                if !pool.isEmpty {
+                    voicePools[name] = pool
+                    voicePoolIndex[name] = 0
+                }
             }
         }
     }
@@ -148,35 +154,9 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
     func ensureBackgroundMusicPlaying() {
         shouldPlayBg = true
         guard let bg = bgPlayer else { return }
+        bg.volume = steadyBgVolume
         if !bg.isPlaying {
-            bg.volume = normalBgVolume
             bg.play()
-        }
-    }
-
-    private func setBackgroundVolume(target: Float, duration: TimeInterval) {
-        bgFadeTimer?.invalidate()
-        guard let bg = bgPlayer else { return }
-        let startVol = bg.volume
-        if duration <= 0.02 || abs(target - startVol) < 0.005 {
-            bg.volume = target
-            return
-        }
-        let steps = 12
-        let interval = duration / Double(steps)
-        var currentStep = 0
-        bgFadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self, weak bg] timer in
-            guard let self = self, let bg = bg else {
-                timer.invalidate()
-                return
-            }
-            currentStep += 1
-            let progress = Float(min(currentStep, steps)) / Float(steps)
-            bg.volume = startVol + (target - startVol) * progress
-            if currentStep >= steps {
-                timer.invalidate()
-                self.bgFadeTimer = nil
-            }
         }
     }
 
@@ -186,19 +166,20 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             introPlayer?.stop()
         }
         ensureBackgroundMusicPlaying()
-        setBackgroundVolume(target: duckedBgVolume, duration: 0.08)
 
-        if let player = voicePlayers[answer.audioFileName] {
+        if let pool = voicePools[answer.audioFileName], !pool.isEmpty {
+            let idx = voicePoolIndex[answer.audioFileName] ?? 0
+            let player = pool[idx % pool.count]
+            voicePoolIndex[answer.audioFileName] = (idx + 1) % pool.count
+
             if let prev = activeVoicePlayer, prev !== player, prev.isPlaying {
                 prev.stop()
                 prev.currentTime = 0
+                prev.prepareToPlay()
             }
-            if player.isPlaying {
-                player.stop()
-            }
+
             activeVoicePlayer = player
             player.currentTime = 0
-            player.prepareToPlay()
             player.play()
         } else {
             speechSynthesizer.stopSpeaking(at: .immediate)
@@ -206,7 +187,6 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             utterance.voice = AVSpeechSynthesisVoice(language: "he-IL")
             utterance.rate = 0.45
             speechSynthesizer.speak(utterance)
-            setBackgroundVolume(target: normalBgVolume, duration: 0.35)
         }
     }
 
@@ -215,9 +195,12 @@ final class ConchAudioManager: NSObject, AVAudioPlayerDelegate {
             if self.isPlayingIntro {
                 self.isPlayingIntro = false
                 self.ensureBackgroundMusicPlaying()
-            } else if player === self.activeVoicePlayer {
-                self.activeVoicePlayer = nil
-                self.setBackgroundVolume(target: self.normalBgVolume, duration: 0.35)
+            } else {
+                player.currentTime = 0
+                player.prepareToPlay()
+                if player === self.activeVoicePlayer {
+                    self.activeVoicePlayer = nil
+                }
             }
         }
     }
@@ -239,12 +222,12 @@ final class ConchStageViewController: UIViewController {
     private let refH: CGFloat = 2340.0
 
     private let answers: [MagicConchAnswer] = [
-        MagicConchAnswer(text: "כן", spriteName: "ans_yes", audioFileName: "yes", yCenterRef: 1850.0, displayDuration: 0.90),
-        MagicConchAnswer(text: "לא....", spriteName: "ans_no_long", audioFileName: "no_long", yCenterRef: 1836.0, displayDuration: 1.45),
-        MagicConchAnswer(text: "לא!", spriteName: "ans_no_sharp", audioFileName: "no_sharp", yCenterRef: 1836.0, displayDuration: 1.15),
-        MagicConchAnswer(text: "לא.", spriteName: "ans_no", audioFileName: "no", yCenterRef: 1850.0, displayDuration: 1.10),
-        MagicConchAnswer(text: "אני לא חושבת", spriteName: "ans_i_dont_think_so", audioFileName: "i_dont_think_so", yCenterRef: 1838.0, displayDuration: 1.75),
-        MagicConchAnswer(text: "אולי יום אחד", spriteName: "ans_maybe_someday", audioFileName: "maybe_someday", yCenterRef: 1838.0, displayDuration: 1.30)
+        MagicConchAnswer(text: "כן", spriteName: "ans_yes", audioFileName: "yes", yCenterRef: 1850.0, displayDuration: 1.05),
+        MagicConchAnswer(text: "לא....", spriteName: "ans_no_long", audioFileName: "no_long", yCenterRef: 1836.0, displayDuration: 1.50),
+        MagicConchAnswer(text: "לא!", spriteName: "ans_no_sharp", audioFileName: "no_sharp", yCenterRef: 1836.0, displayDuration: 1.20),
+        MagicConchAnswer(text: "לא.", spriteName: "ans_no", audioFileName: "no", yCenterRef: 1850.0, displayDuration: 1.15),
+        MagicConchAnswer(text: "אני לא חושבת", spriteName: "ans_i_dont_think_so", audioFileName: "i_dont_think_so", yCenterRef: 1838.0, displayDuration: 1.95),
+        MagicConchAnswer(text: "אולי יום אחד", spriteName: "ans_maybe_someday", audioFileName: "maybe_someday", yCenterRef: 1838.0, displayDuration: 1.45)
     ]
 
     private let bgImageView = UIImageView()
@@ -354,7 +337,7 @@ final class ConchStageViewController: UIViewController {
         stringFillLayer.lineWidth = 10.5 * scale
 
         let ringDiameter = 104.0 * scale
-        let hitDiameter = max(180.0 * scale, 104.0)
+        let hitDiameter = max(190.0 * scale, 110.0)
         ringHitContainer.bounds = CGRect(x: 0, y: 0, width: hitDiameter, height: hitDiameter)
         ringImageView.bounds = CGRect(x: 0, y: 0, width: ringDiameter, height: ringDiameter)
         ringImageView.center = CGPoint(x: hitDiameter / 2.0, y: hitDiameter / 2.0)
@@ -495,7 +478,7 @@ final class ConchStageViewController: UIViewController {
                 self.updateStringPath(toRingCenter: self.restingRingCenter)
             }
 
-            if effectivePull >= 8.0 {
+            if effectivePull >= 6.0 {
                 triggerConchResponse()
             }
 
@@ -539,23 +522,20 @@ final class ConchStageViewController: UIViewController {
 
         audioManager.playConchAnswer(chosen)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-            guard let self = self, self.answerToken == token else { return }
-            if let sprite = AssetStore.sprite(named: chosen.spriteName) {
-                self.answerImageView.image = sprite
-                self.answerImageView.bounds = CGRect(
-                    x: 0,
-                    y: 0,
-                    width: sprite.size.width * self.currentScale,
-                    height: sprite.size.height * self.currentScale
-                )
-                self.answerImageView.center = self.mappedPoint(rx: 540.0, ry: chosen.yCenterRef)
-                self.answerImageView.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
+        if let sprite = AssetStore.sprite(named: chosen.spriteName) {
+            answerImageView.image = sprite
+            answerImageView.bounds = CGRect(
+                x: 0,
+                y: 0,
+                width: sprite.size.width * currentScale,
+                height: sprite.size.height * currentScale
+            )
+            answerImageView.center = mappedPoint(rx: 540.0, ry: chosen.yCenterRef)
+            answerImageView.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
 
-                UIView.animate(withDuration: 0.10, delay: 0, options: [.curveEaseOut]) {
-                    self.answerImageView.alpha = 1.0
-                    self.answerImageView.transform = .identity
-                }
+            UIView.animate(withDuration: 0.10, delay: 0, options: [.curveEaseOut]) {
+                self.answerImageView.alpha = 1.0
+                self.answerImageView.transform = .identity
             }
         }
 
