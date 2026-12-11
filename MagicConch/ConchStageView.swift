@@ -14,15 +14,17 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private struct ConchAnswer {
         let imageName: String
         let soundName: String
+        let yCenterDesign: CGFloat
+        let displayDuration: TimeInterval
     }
 
     private let answers: [ConchAnswer] = [
-        ConchAnswer(imageName: "ans_yes", soundName: "yes"),
-        ConchAnswer(imageName: "ans_no", soundName: "no"),
-        ConchAnswer(imageName: "ans_no_sharp", soundName: "no_sharp"),
-        ConchAnswer(imageName: "ans_no_long", soundName: "no_long"),
-        ConchAnswer(imageName: "ans_maybe_someday", soundName: "maybe_someday"),
-        ConchAnswer(imageName: "ans_i_dont_think_so", soundName: "i_dont_think_so")
+        ConchAnswer(imageName: "ans_yes", soundName: "yes", yCenterDesign: 1850.0, displayDuration: 1.25),
+        ConchAnswer(imageName: "ans_no", soundName: "no", yCenterDesign: 1850.0, displayDuration: 1.50),
+        ConchAnswer(imageName: "ans_no_sharp", soundName: "no_sharp", yCenterDesign: 1836.0, displayDuration: 1.45),
+        ConchAnswer(imageName: "ans_no_long", soundName: "no_long", yCenterDesign: 1836.0, displayDuration: 1.90),
+        ConchAnswer(imageName: "ans_maybe_someday", soundName: "maybe_someday", yCenterDesign: 1838.0, displayDuration: 1.50),
+        ConchAnswer(imageName: "ans_i_dont_think_so", soundName: "i_dont_think_so", yCenterDesign: 1838.0, displayDuration: 1.75)
     ]
 
     private var shuffledIndices: [Int] = []
@@ -30,27 +32,34 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
 
     private let bgView = UIImageView()
     private let shellView = UIImageView()
-    private let answerView = UIImageView()
-
+    private let rippleContainer = UIView()
+    private let stringOverlayView = UIView()
     private let stringOutlineLayer = CAShapeLayer()
     private let stringFillLayer = CAShapeLayer()
-    private let ringLayer = CAShapeLayer()
+    private let ringView = UIImageView()
+    private let answerView = UIImageView()
 
-    // Design coordinates in 1080 x 2400 space
+    // Exact 1080 x 2340 design coordinate space matching bg_clean.png & conch_shell.png
     private let designW: CGFloat = 1080.0
-    private let designH: CGFloat = 2400.0
-    private let shellBaseCenterDesign = CGPoint(x: 540.0, y: 1125.0)
-    private let shellSizeDesign = CGSize(width: 720.0, height: 840.0)
-    private let anchorOffsetFromShellCenterDesign = CGPoint(x: 8.0, y: -78.0)
-    private let restRingOffsetFromAnchorDesign = CGPoint(x: 8.0, y: -62.0)
-    private let maxPullRadiusDesign: CGFloat = 460.0
-    private let triggerThresholdDesign: CGFloat = 95.0
+    private let designH: CGFloat = 2340.0
+    private let shellBaseCenterDesign = CGPoint(x: 545.0, y: 1190.0)
+    private let shellSizeDesign = CGSize(width: 750.0, height: 1120.0)
+    private let anchorBaseDesign = CGPoint(x: 548.0, y: 1047.0)
+    private let restRingBaseDesign = CGPoint(x: 572.0, y: 972.0)
+    private let ringDiameterDesign: CGFloat = 104.0
+    private let ringEdgeRadiusDesign: CGFloat = 43.0
+    private let maxPullRadiusDesign: CGFloat = 335.0
+    private let restingRingAngle: CGFloat = -0.30
 
     private var currentBobOffsetY: CGFloat = 0.0
     private var ringOffsetFromRest: CGPoint = .zero
     private var ringVelocity: CGPoint = .zero
     private var isDraggingRing = false
+    private var maxPullDuringDrag: CGFloat = 0.0
+    private var touchStartPoint: CGPoint = .zero
     private var didPlayIntro = false
+    private var answerToken = UUID()
+    private var lastTriggerTime: CFTimeInterval = 0
 
     private var displayLink: CADisplayLink?
     private var lastFrameTimestamp: CFTimeInterval = 0
@@ -60,6 +69,9 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private var activeVoicePlayer: AVAudioPlayer?
     private var preloadedVoices: [String: AVAudioPlayer] = [:]
 
+    private let normalBgVolume: Float = 0.36
+    private let duckedBgVolume: Float = 0.13
+
     private let impactSoft = UIImpactFeedbackGenerator(style: .light)
     private let impactSnap = UIImpactFeedbackGenerator(style: .medium)
 
@@ -68,7 +80,7 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(red: 0.10, green: 0.43, blue: 0.68, alpha: 1.0)
+        view.backgroundColor = UIColor(red: 0.14, green: 0.52, blue: 0.80, alpha: 1.0)
         view.isMultipleTouchEnabled = false
 
         setupViews()
@@ -81,7 +93,11 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         super.viewDidAppear(animated)
         if !didPlayIntro {
             didPlayIntro = true
-            playIntroAndMusic()
+            // Short 0.26s hardware warm-up delay so iOS never clips the first syllable "קונכייה"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { [weak self] in
+                guard let self = self, UIApplication.shared.applicationState == .active else { return }
+                self.playIntroAndMusic()
+            }
         }
     }
 
@@ -96,41 +112,57 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     }
 
     private func setupViews() {
-        bgView.image = UIImage(named: "bg_clean")
+        bgView.image = loadPNG("bg_clean")
         bgView.contentMode = .scaleAspectFill
         bgView.clipsToBounds = true
+        bgView.isOpaque = true
+        bgView.isUserInteractionEnabled = false
         view.addSubview(bgView)
 
-        shellView.image = UIImage(named: "conch_shell")
-        shellView.contentMode = .scaleAspectFit
+        shellView.image = loadPNG("conch_shell")
+        shellView.contentMode = .scaleToFill
         shellView.isUserInteractionEnabled = false
         view.addSubview(shellView)
 
-        answerView.contentMode = .scaleAspectFit
+        rippleContainer.isUserInteractionEnabled = false
+        rippleContainer.alpha = 0.88
+        view.addSubview(rippleContainer)
+
+        // String overlay ABOVE conch shell so the string never disappears behind the shell
+        stringOverlayView.backgroundColor = .clear
+        stringOverlayView.isUserInteractionEnabled = false
+        view.addSubview(stringOverlayView)
+
+        stringOutlineLayer.fillColor = UIColor.clear.cgColor
+        stringOutlineLayer.strokeColor = UIColor(red: 0.24, green: 0.14, blue: 0.16, alpha: 1.0).cgColor
+        stringOutlineLayer.lineCap = .round
+        stringOverlayView.layer.addSublayer(stringOutlineLayer)
+
+        stringFillLayer.fillColor = UIColor.clear.cgColor
+        stringFillLayer.strokeColor = UIColor(red: 0.94, green: 0.73, blue: 0.78, alpha: 1.0).cgColor
+        stringFillLayer.lineCap = .round
+        stringOverlayView.layer.addSublayer(stringFillLayer)
+
+        // Authentic cartoon pull ring on top of the string
+        ringView.image = loadPNG("pull_ring")
+        ringView.contentMode = .scaleToFill
+        ringView.isUserInteractionEnabled = false
+        view.addSubview(ringView)
+
+        answerView.contentMode = .scaleToFill
         answerView.alpha = 0.0
         answerView.isUserInteractionEnabled = false
         view.addSubview(answerView)
 
-        stringOutlineLayer.fillColor = UIColor.clear.cgColor
-        stringOutlineLayer.strokeColor = UIColor(red: 0.28, green: 0.16, blue: 0.18, alpha: 1.0).cgColor
-        stringOutlineLayer.lineCap = .round
-        view.layer.addSublayer(stringOutlineLayer)
-
-        stringFillLayer.fillColor = UIColor.clear.cgColor
-        stringFillLayer.strokeColor = UIColor(red: 0.96, green: 0.76, blue: 0.80, alpha: 1.0).cgColor
-        stringFillLayer.lineCap = .round
-        view.layer.addSublayer(stringFillLayer)
-
-        ringLayer.fillRule = .evenOdd
-        ringLayer.fillColor = UIColor.white.cgColor
-        ringLayer.strokeColor = UIColor(red: 0.28, green: 0.16, blue: 0.18, alpha: 1.0).cgColor
-        ringLayer.shadowColor = UIColor.black.cgColor
-        ringLayer.shadowOpacity = 0.22
-        ringLayer.shadowRadius = 4.0
-        ringLayer.shadowOffset = CGSize(width: 0, height: 2)
-        view.layer.addSublayer(ringLayer)
-
         layoutStageElements()
+    }
+
+    private func loadPNG(_ name: String) -> UIImage? {
+        if let url = Bundle.main.url(forResource: name, withExtension: "png"),
+           let img = UIImage(contentsOfFile: url.path) {
+            return img
+        }
+        return UIImage(named: name)
     }
 
     private func setupAudio() {
@@ -141,7 +173,7 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         if let bgURL = Bundle.main.url(forResource: "bg_music", withExtension: "m4a") {
             bgPlayer = try? AVAudioPlayer(contentsOf: bgURL)
             bgPlayer?.numberOfLoops = -1
-            bgPlayer?.volume = 0.50
+            bgPlayer?.volume = normalBgVolume
             bgPlayer?.prepareToPlay()
         }
 
@@ -166,20 +198,25 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private func playIntroAndMusic() {
         try? AVAudioSession.sharedInstance().setActive(true)
         if let intro = introPlayer {
-            bgPlayer?.volume = 0.14
-            bgPlayer?.play()
             intro.currentTime = 0
             intro.play()
         } else {
-            bgPlayer?.volume = 0.50
+            bgPlayer?.volume = normalBgVolume
             bgPlayer?.play()
         }
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        if player === introPlayer || player === activeVoicePlayer {
+        if player === introPlayer {
+            if UIApplication.shared.applicationState == .active && activeVoicePlayer == nil {
+                bgPlayer?.volume = normalBgVolume
+                bgPlayer?.play()
+            }
+        } else if player === activeVoicePlayer {
             activeVoicePlayer = nil
-            bgPlayer?.setVolume(0.50, fadeDuration: 0.25)
+            if UIApplication.shared.applicationState == .active {
+                bgPlayer?.setVolume(normalBgVolume, fadeDuration: 0.22)
+            }
         }
     }
 
@@ -224,10 +261,11 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     }
 
     @objc private func handleDidBecomeActive() {
-        if didPlayIntro {
+        guard UIApplication.shared.applicationState == .active else { return }
+        if didPlayIntro && introPlayer?.isPlaying != true {
             try? AVAudioSession.sharedInstance().setActive(true)
             if bgPlayer?.isPlaying == false {
-                bgPlayer?.volume = 0.50
+                bgPlayer?.volume = (activeVoicePlayer != nil) ? duckedBgVolume : normalBgVolume
                 bgPlayer?.play()
             }
         }
@@ -250,26 +288,20 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     }
 
     private func liveAnchorPoint() -> CGPoint {
-        let m = stageMetrics()
-        let baseShell = viewPoint(fromDesign: shellBaseCenterDesign)
-        return CGPoint(
-            x: baseShell.x + anchorOffsetFromShellCenterDesign.x * m.scale,
-            y: baseShell.y + currentBobOffsetY + anchorOffsetFromShellCenterDesign.y * m.scale
-        )
+        let base = viewPoint(fromDesign: anchorBaseDesign)
+        return CGPoint(x: base.x, y: base.y + currentBobOffsetY)
     }
 
     private func liveRestRingCenter() -> CGPoint {
-        let m = stageMetrics()
-        let anchor = liveAnchorPoint()
-        return CGPoint(
-            x: anchor.x + restRingOffsetFromAnchorDesign.x * m.scale,
-            y: anchor.y + restRingOffsetFromAnchorDesign.y * m.scale
-        )
+        let base = viewPoint(fromDesign: restRingBaseDesign)
+        return CGPoint(x: base.x, y: base.y + currentBobOffsetY)
     }
 
     private func layoutStageElements() {
         let bounds = view.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
         bgView.frame = bounds
+        stringOverlayView.frame = bounds
 
         let m = stageMetrics()
         let shellCenter = viewPoint(fromDesign: shellBaseCenterDesign)
@@ -281,11 +313,38 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         )
         shellView.center = CGPoint(x: shellCenter.x, y: shellCenter.y + currentBobOffsetY)
 
-        let answerCenter = viewPoint(fromDesign: CGPoint(x: 540.0, y: 1740.0))
-        answerView.bounds = CGRect(x: 0, y: 0, width: 780.0 * m.scale, height: 185.0 * m.scale)
-        answerView.center = answerCenter
+        let ringDiam = ringDiameterDesign * m.scale
+        ringView.bounds = CGRect(x: 0, y: 0, width: ringDiam, height: ringDiam)
+
+        let anchor = liveAnchorPoint()
+        rippleContainer.bounds = CGRect(x: 0, y: 0, width: 120.0 * m.scale, height: 120.0 * m.scale)
+        rippleContainer.center = CGPoint(x: anchor.x + 12.0 * m.scale, y: anchor.y - 16.0 * m.scale)
+        rebuildRippleLayers()
 
         updateStringAndRingGeometry()
+    }
+
+    private func rebuildRippleLayers() {
+        rippleContainer.layer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        let m = stageMetrics()
+        let center = CGPoint(x: rippleContainer.bounds.midX, y: rippleContainer.bounds.midY)
+        for i in 0..<2 {
+            let radius = (26.0 + CGFloat(i) * 14.0) * m.scale
+            let arcPath = UIBezierPath(
+                arcCenter: center,
+                radius: radius,
+                startAngle: -.pi * 0.56,
+                endAngle: -.pi * 0.14,
+                clockwise: true
+            )
+            let layer = CAShapeLayer()
+            layer.path = arcPath.cgPath
+            layer.strokeColor = UIColor.white.withAlphaComponent(0.85).cgColor
+            layer.fillColor = UIColor.clear.cgColor
+            layer.lineWidth = 4.5 * m.scale
+            layer.lineCap = .round
+            rippleContainer.layer.addSublayer(layer)
+        }
     }
 
     private func updateStringAndRingGeometry() {
@@ -293,22 +352,16 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         let anchor = liveAnchorPoint()
         let rest = liveRestRingCenter()
         let ringCenter = CGPoint(x: rest.x + ringOffsetFromRest.x, y: rest.y + ringOffsetFromRest.y)
-
-        let outerRadius: CGFloat = 24.0 * m.scale
-        let innerRadius: CGFloat = 11.5 * m.scale
+        let ringEdgeRadius = ringEdgeRadiusDesign * m.scale
 
         let dx = ringCenter.x - anchor.x
         let dy = ringCenter.y - anchor.y
         let dist = hypot(dx, dy)
 
         let stringEnd: CGPoint
-        if dist > outerRadius * 0.65 {
-            let ux = dx / dist
-            let uy = dy / dist
-            stringEnd = CGPoint(
-                x: ringCenter.x - ux * (outerRadius - 2.0 * m.scale),
-                y: ringCenter.y - uy * (outerRadius - 2.0 * m.scale)
-            )
+        if dist > ringEdgeRadius {
+            let ratio = (dist - ringEdgeRadius) / dist
+            stringEnd = CGPoint(x: anchor.x + dx * ratio, y: anchor.y + dy * ratio)
         } else {
             stringEnd = ringCenter
         }
@@ -319,33 +372,19 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-
-        stringOutlineLayer.lineWidth = 10.5 * m.scale
+        stringOutlineLayer.lineWidth = 15.0 * m.scale
         stringOutlineLayer.path = linePath.cgPath
-
-        stringFillLayer.lineWidth = 6.5 * m.scale
+        stringFillLayer.lineWidth = 9.5 * m.scale
         stringFillLayer.path = linePath.cgPath
-
-        let ringPath = UIBezierPath(
-            arcCenter: ringCenter,
-            radius: outerRadius,
-            startAngle: 0,
-            endAngle: .pi * 2.0,
-            clockwise: true
-        )
-        ringPath.append(
-            UIBezierPath(
-                arcCenter: ringCenter,
-                radius: innerRadius,
-                startAngle: 0,
-                endAngle: .pi * 2.0,
-                clockwise: false
-            )
-        )
-        ringLayer.lineWidth = 3.0 * m.scale
-        ringLayer.path = ringPath.cgPath
-
         CATransaction.commit()
+
+        ringView.center = ringCenter
+        let pullMag = hypot(ringOffsetFromRest.x, ringOffsetFromRest.y)
+        if pullMag > 10.0 * m.scale {
+            ringView.transform = CGAffineTransform(rotationAngle: atan2(dy, dx) + (.pi / 2.0))
+        } else {
+            ringView.transform = CGAffineTransform(rotationAngle: restingRingAngle)
+        }
     }
 
     private func startDisplayLink() {
@@ -364,13 +403,17 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         lastFrameTimestamp = link.timestamp
 
         let m = stageMetrics()
-        currentBobOffsetY = sin(CGFloat(link.timestamp) * 2.1) * 4.5 * m.scale
+        currentBobOffsetY = sin(CGFloat(link.timestamp) * 2.0) * 4.0 * m.scale
+
         let baseShell = viewPoint(fromDesign: shellBaseCenterDesign)
         shellView.center = CGPoint(x: baseShell.x, y: baseShell.y + currentBobOffsetY)
 
+        let anchor = liveAnchorPoint()
+        rippleContainer.center = CGPoint(x: anchor.x + 12.0 * m.scale, y: anchor.y - 16.0 * m.scale)
+
         if !isDraggingRing {
-            let stiffness: CGFloat = 290.0
-            let damping: CGFloat = 21.0
+            let stiffness: CGFloat = 310.0
+            let damping: CGFloat = 21.5
 
             let ax = -stiffness * ringOffsetFromRest.x - damping * ringVelocity.x
             let ay = -stiffness * ringOffsetFromRest.y - damping * ringVelocity.y
@@ -390,6 +433,12 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         updateStringAndRingGeometry()
     }
 
+    private func hideCurrentAnswerImmediately() {
+        answerToken = UUID()
+        answerView.layer.removeAllAnimations()
+        answerView.alpha = 0.0
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard let touch = touches.first else { return }
         let p = touch.location(in: view)
@@ -401,11 +450,16 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         let distToVisual = hypot(p.x - currentRingCenter.x, p.y - currentRingCenter.y)
         let distToRest = hypot(p.x - rest.x, p.y - rest.y)
         let distToShell = hypot(p.x - shellCenter.x, p.y - shellCenter.y)
-        let grabRadius = 270.0 * m.scale
+        let grabRadius = 260.0 * m.scale
 
         guard min(distToVisual, min(distToRest, distToShell)) <= grabRadius else { return }
 
+        // Clear any previous subtitle immediately when starting a new pull
+        hideCurrentAnswerImmediately()
+
         isDraggingRing = true
+        touchStartPoint = p
+        maxPullDuringDrag = hypot(ringOffsetFromRest.x, ringOffsetFromRest.y)
         ringVelocity = .zero
         impactSoft.prepare()
         impactSoft.impactOccurred(intensity: 0.65)
@@ -418,37 +472,54 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finishRingDrag()
+        finishRingDrag(cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finishRingDrag()
+        finishRingDrag(cancelled: true)
     }
 
     private func updateDraggedRing(to fingerPoint: CGPoint) {
         let m = stageMetrics()
+        let anchor = liveAnchorPoint()
         let rest = liveRestRingCenter()
-        var dx = fingerPoint.x - rest.x
-        var dy = fingerPoint.y - rest.y
+
+        var dx = fingerPoint.x - anchor.x
+        var dy = fingerPoint.y - anchor.y
         let maxR = maxPullRadiusDesign * m.scale
         let dist = hypot(dx, dy)
-        if dist > maxR {
+        if dist > maxR && dist > 0.001 {
             dx = (dx / dist) * maxR
             dy = (dy / dist) * maxR
         }
-        ringOffsetFromRest = CGPoint(x: dx, y: dy)
+
+        let targetRingCenter = CGPoint(x: anchor.x + dx, y: anchor.y + dy)
+        ringOffsetFromRest = CGPoint(x: targetRingCenter.x - rest.x, y: targetRingCenter.y - rest.y)
+        let currentPull = hypot(ringOffsetFromRest.x, ringOffsetFromRest.y)
+        if currentPull > maxPullDuringDrag {
+            maxPullDuringDrag = currentPull
+        }
         updateStringAndRingGeometry()
     }
 
-    private func finishRingDrag() {
+    private func finishRingDrag(cancelled: Bool) {
         guard isDraggingRing else { return }
         isDraggingRing = false
+        guard !cancelled else { return }
 
         let m = stageMetrics()
-        let pullDist = hypot(ringOffsetFromRest.x, ringOffsetFromRest.y)
-        let threshold = triggerThresholdDesign * m.scale
+        let pullDist = max(hypot(ringOffsetFromRest.x, ringOffsetFromRest.y), maxPullDuringDrag)
+        let minDragToTrigger = 14.0 * m.scale
 
-        if pullDist >= threshold {
+        // If user quickly tapped the ring without dragging far, give a crisp upward flick impulse and still answer!
+        if pullDist < minDragToTrigger {
+            ringOffsetFromRest = CGPoint(x: 24.0 * m.scale, y: -32.0 * m.scale)
+            updateStringAndRingGeometry()
+        }
+
+        let now = CACurrentMediaTime()
+        if now - lastTriggerTime >= 0.14 {
+            lastTriggerTime = now
             impactSnap.impactOccurred(intensity: 0.9)
             triggerConchResponse()
         }
@@ -477,82 +548,111 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         activeVoicePlayer?.stop()
 
         if let voice = preloadedVoices[chosen.soundName] {
-            bgPlayer?.setVolume(0.14, fadeDuration: 0.06)
+            if bgPlayer?.isPlaying == false {
+                bgPlayer?.volume = duckedBgVolume
+                bgPlayer?.play()
+            } else {
+                bgPlayer?.setVolume(duckedBgVolume, fadeDuration: 0.05)
+            }
             voice.currentTime = 0
             voice.play()
             activeVoicePlayer = voice
         }
 
+        // Pulse sound-wave ripples next to the hole
+        rippleContainer.layer.removeAllAnimations()
+        rippleContainer.transform = CGAffineTransform(scaleX: 1.22, y: 1.22)
+        rippleContainer.alpha = 1.0
+        UIView.animate(withDuration: 0.35, delay: 0, options: [.curveEaseOut]) {
+            self.rippleContainer.transform = .identity
+            self.rippleContainer.alpha = 0.88
+        }
+
         spawnBubbleBurst()
 
+        let token = UUID()
+        answerToken = token
+        let m = stageMetrics()
+
         answerView.layer.removeAllAnimations()
-        answerView.image = UIImage(named: chosen.imageName)
+        if let sprite = loadPNG(chosen.imageName) {
+            answerView.image = sprite
+            answerView.bounds = CGRect(
+                x: 0,
+                y: 0,
+                width: sprite.size.width * m.scale,
+                height: sprite.size.height * m.scale
+            )
+            answerView.center = viewPoint(fromDesign: CGPoint(x: 540.0, y: chosen.yCenterDesign))
+        }
         answerView.alpha = 0.0
-        answerView.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+        answerView.transform = CGAffineTransform(scaleX: 0.86, y: 0.86)
 
         UIView.animate(
-            withDuration: 0.24,
+            withDuration: 0.14,
             delay: 0,
-            usingSpringWithDamping: 0.68,
-            initialSpringVelocity: 0.6,
-            options: [.allowUserInteraction]
+            options: [.curveEaseOut, .allowUserInteraction]
         ) {
             self.answerView.alpha = 1.0
             self.answerView.transform = .identity
         }
 
-        UIView.animate(
-            withDuration: 0.45,
-            delay: 1.85,
-            options: [.allowUserInteraction, .beginFromCurrentState]
-        ) {
-            self.answerView.alpha = 0.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + chosen.displayDuration) { [weak self] in
+            guard let self = self, self.answerToken == token else { return }
+            UIView.animate(
+                withDuration: 0.34,
+                delay: 0,
+                options: [.curveEaseInOut, .allowUserInteraction]
+            ) {
+                self.answerView.alpha = 0.0
+            }
         }
     }
 
     private func spawnBubbleBurst() {
         let m = stageMetrics()
-        let origin = viewPoint(fromDesign: CGPoint(x: 615.0, y: 1120.0))
+        let origin = viewPoint(fromDesign: CGPoint(x: 690.0, y: 1120.0))
         let bubbleCount = 8
 
         for i in 0..<bubbleCount {
-            let diameter = CGFloat.random(in: 24.0...52.0) * m.scale
+            let diameter = CGFloat.random(in: 42.0...96.0) * m.scale
             let bubble = UIView(frame: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+            bubble.isUserInteractionEnabled = false
             bubble.center = CGPoint(
-                x: origin.x + CGFloat.random(in: -30.0...45.0) * m.scale,
-                y: origin.y + CGFloat.random(in: -45.0...45.0) * m.scale
+                x: origin.x + CGFloat.random(in: -40.0...160.0) * m.scale,
+                y: origin.y + CGFloat.random(in: -80.0...90.0) * m.scale
             )
             bubble.layer.cornerRadius = diameter * 0.5
-            bubble.layer.borderWidth = 2.0 * m.scale
-            bubble.layer.borderColor = UIColor.white.withAlphaComponent(0.85).cgColor
-            bubble.backgroundColor = UIColor.white.withAlphaComponent(0.22)
+            bubble.layer.borderWidth = max(1.5, diameter * 0.036)
+            bubble.layer.borderColor = UIColor.white.withAlphaComponent(0.88).cgColor
+            bubble.backgroundColor = UIColor.white.withAlphaComponent(0.18)
 
             let shine = UIView(
                 frame: CGRect(
-                    x: diameter * 0.22,
+                    x: diameter * 0.20,
                     y: diameter * 0.20,
-                    width: diameter * 0.24,
-                    height: diameter * 0.24
+                    width: diameter * 0.22,
+                    height: diameter * 0.14
                 )
             )
-            shine.layer.cornerRadius = diameter * 0.12
-            shine.backgroundColor = UIColor.white.withAlphaComponent(0.85)
+            shine.layer.cornerRadius = diameter * 0.07
+            shine.backgroundColor = UIColor.white.withAlphaComponent(0.78)
+            shine.transform = CGAffineTransform(rotationAngle: -0.55)
             bubble.addSubview(shine)
 
-            view.addSubview(bubble)
+            view.insertSubview(bubble, belowSubview: answerView)
 
-            let targetX = bubble.center.x + CGFloat.random(in: -85.0...125.0) * m.scale
-            let targetY = bubble.center.y - CGFloat.random(in: 300.0...540.0) * m.scale
-            let delay = Double(i) * 0.04
+            let targetX = bubble.center.x + CGFloat.random(in: -30.0...30.0) * m.scale
+            let targetY = -90.0
+            let delay = Double(i) * 0.05
 
             UIView.animate(
-                withDuration: Double.random(in: 0.90...1.35),
+                withDuration: Double.random(in: 1.50...2.15),
                 delay: delay,
                 options: [.curveEaseOut]
             ) {
                 bubble.center = CGPoint(x: targetX, y: targetY)
                 bubble.alpha = 0.0
-                bubble.transform = CGAffineTransform(scaleX: 1.18, y: 1.18)
             } completion: { _ in
                 bubble.removeFromSuperview()
             }
