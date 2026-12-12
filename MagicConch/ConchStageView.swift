@@ -57,9 +57,10 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private var isDraggingRing = false
     private var maxPullDuringDrag: CGFloat = 0.0
     private var touchStartPoint: CGPoint = .zero
-    private var didPlayIntro = false
+    // v19: explicit intro state so background music can never start before the intro sentence ends
+    private enum IntroState { case notStarted, playing, finished }
+    private var introState: IntroState = .notStarted
     private var answerToken = UUID()
-    private var lastTriggerTime: CFTimeInterval = 0
 
     private var displayLink: CADisplayLink?
     private var lastFrameTimestamp: CFTimeInterval = 0
@@ -91,14 +92,9 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if !didPlayIntro {
-            didPlayIntro = true
-            // Short 0.26s hardware warm-up delay so iOS never clips the first syllable "קונכייה"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) { [weak self] in
-                guard let self = self, UIApplication.shared.applicationState == .active else { return }
-                self.playIntroAndMusic()
-            }
-        }
+        // v19: no fixed delay + "give up if not active" guard (that could skip the intro entirely
+        // on a slow cold launch). The intro starts on the first moment the app is truly active.
+        startIntroIfNeeded()
     }
 
     override func viewDidLayoutSubviews() {
@@ -195,24 +191,49 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         }
     }
 
-    private func playIntroAndMusic() {
+    private func startIntroIfNeeded() {
+        guard introState != .finished, introState != .playing else { return }
+        guard isViewLoaded, view.window != nil,
+              UIApplication.shared.applicationState == .active else { return }
+
         try? AVAudioSession.sharedInstance().setActive(true)
-        if let intro = introPlayer {
-            intro.currentTime = 0
-            intro.play()
-        } else {
-            bgPlayer?.volume = normalBgVolume
-            bgPlayer?.play()
+        guard let intro = introPlayer else {
+            introState = .finished
+            startBackgroundMusic(volume: normalBgVolume)
+            return
         }
+        introState = .playing
+        intro.currentTime = 0
+        intro.prepareToPlay()
+        // Schedule on the audio hardware clock instead of play(): the output route is already
+        // running when the first sample is due, so the first syllable is never swallowed.
+        intro.play(atTime: intro.deviceCurrentTime + 0.12)
+    }
+
+    private func startBackgroundMusic(volume: Float) {
+        guard UIApplication.shared.applicationState == .active, let bg = bgPlayer else { return }
+        bg.volume = volume
+        if !bg.isPlaying { bg.play() }
+    }
+
+    /// pause() + rewind instead of stop(): stop() un-prepares AVAudioPlayer, which adds decode
+    /// latency on the next play() and clips the first syllable of the answer.
+    private func haltAndRewind(_ player: AVAudioPlayer?) {
+        guard let player = player else { return }
+        player.pause()
+        player.currentTime = 0
+        player.prepareToPlay()
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         if player === introPlayer {
-            if UIApplication.shared.applicationState == .active && activeVoicePlayer == nil {
-                bgPlayer?.volume = normalBgVolume
-                bgPlayer?.play()
+            introState = .finished
+            player.prepareToPlay()
+            if activeVoicePlayer == nil {
+                startBackgroundMusic(volume: normalBgVolume)
             }
         } else if player === activeVoicePlayer {
+            player.prepareToPlay()
             activeVoicePlayer = nil
             if UIApplication.shared.applicationState == .active {
                 bgPlayer?.setVolume(normalBgVolume, fadeDuration: 0.22)
@@ -254,20 +275,25 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     }
 
     @objc private func handleImmediateStopAudio() {
-        introPlayer?.stop()
-        activeVoicePlayer?.stop()
+        // Interrupted intro is replayed from the start next time the app is active
+        if introState == .playing { introState = .notStarted }
+        haltAndRewind(introPlayer)
+        haltAndRewind(activeVoicePlayer)
         activeVoicePlayer = nil
-        bgPlayer?.stop()
+        bgPlayer?.pause()
+        hideCurrentAnswerImmediately()
+        if isDraggingRing { isDraggingRing = false }
     }
 
     @objc private func handleDidBecomeActive() {
         guard UIApplication.shared.applicationState == .active else { return }
-        if didPlayIntro && introPlayer?.isPlaying != true {
+        // v19 fix: at cold launch didBecomeActive arrived ~0.2s before the delayed intro and
+        // started bg_music on top of it. Background music now only resumes after the intro.
+        if introState != .finished {
+            startIntroIfNeeded()
+        } else if introPlayer?.isPlaying != true {
             try? AVAudioSession.sharedInstance().setActive(true)
-            if bgPlayer?.isPlaying == false {
-                bgPlayer?.volume = (activeVoicePlayer != nil) ? duckedBgVolume : normalBgVolume
-                bgPlayer?.play()
-            }
+            startBackgroundMusic(volume: (activeVoicePlayer != nil) ? duckedBgVolume : normalBgVolume)
         }
     }
 
@@ -411,6 +437,14 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         let anchor = liveAnchorPoint()
         rippleContainer.center = CGPoint(x: anchor.x + 12.0 * m.scale, y: anchor.y - 16.0 * m.scale)
 
+        // v19: sound-wave arcs pulse while the ring is being pulled (stronger the further it is pulled)
+        if isDraggingRing {
+            let pullFrac = min(1.0, hypot(ringOffsetFromRest.x, ringOffsetFromRest.y) / (maxPullRadiusDesign * m.scale))
+            let pulse = 1.0 + (0.06 + 0.16 * pullFrac) * (0.5 + 0.5 * sin(CGFloat(link.timestamp) * 14.0))
+            rippleContainer.transform = CGAffineTransform(scaleX: pulse, y: pulse)
+            rippleContainer.alpha = 0.88 + 0.12 * pullFrac
+        }
+
         if !isDraggingRing {
             let stiffness: CGFloat = 310.0
             let damping: CGFloat = 21.5
@@ -445,14 +479,20 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         let m = stageMetrics()
         let rest = liveRestRingCenter()
         let currentRingCenter = CGPoint(x: rest.x + ringOffsetFromRest.x, y: rest.y + ringOffsetFromRest.y)
-        let shellCenter = shellView.center
-
         let distToVisual = hypot(p.x - currentRingCenter.x, p.y - currentRingCenter.y)
         let distToRest = hypot(p.x - rest.x, p.y - rest.y)
-        let distToShell = hypot(p.x - shellCenter.x, p.y - shellCenter.y)
-        let grabRadius = 260.0 * m.scale
+        let distToAnchor = hypot(p.x - liveAnchorPoint().x, p.y - liveAnchorPoint().y)
+        let grabRadius = max(260.0 * m.scale, 64.0) // never below a comfortable 64pt finger radius
 
-        guard min(distToVisual, min(distToRest, distToShell)) <= grabRadius else { return }
+        // v19: the old check measured distance to the shell's CENTER only, so most of the shell
+        // body (~260x390pt) was a dead zone. Now the whole shell rectangle counts too.
+        let onShell = shellView.frame.insetBy(dx: -12.0, dy: -12.0).contains(p)
+        let nearRing = min(distToVisual, min(distToRest, distToAnchor)) <= grabRadius
+        guard onShell || nearRing else { return }
+
+        // Any in-flight voice from the previous answer is cut so the new answer is never masked
+        haltAndRewind(activeVoicePlayer)
+        activeVoicePlayer = nil
 
         // Clear any previous subtitle immediately when starting a new pull
         hideCurrentAnswerImmediately()
@@ -476,7 +516,10 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        finishRingDrag(cancelled: true)
+        // v19: UIKit/SwiftUI can cancel a short touch (gesture arbitration) while the app stays
+        // active; that was a silent "ring snaps back with no answer" case. Only a real exit
+        // (app no longer active) is treated as a cancel now.
+        finishRingDrag(cancelled: UIApplication.shared.applicationState != .active)
     }
 
     private func updateDraggedRing(to fingerPoint: CGPoint) {
@@ -505,6 +548,8 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private func finishRingDrag(cancelled: Bool) {
         guard isDraggingRing else { return }
         isDraggingRing = false
+        rippleContainer.transform = .identity
+        rippleContainer.alpha = 0.88
         guard !cancelled else { return }
 
         let m = stageMetrics()
@@ -517,12 +562,10 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
             updateStringAndRingGeometry()
         }
 
-        let now = CACurrentMediaTime()
-        if now - lastTriggerTime >= 0.14 {
-            lastTriggerTime = now
-            impactSnap.impactOccurred(intensity: 0.9)
-            triggerConchResponse()
-        }
+        // v19: removed the 0.14s debounce — a fast second tap was silently ignored ("dead" tap).
+        // Every release of a grabbed ring now answers.
+        impactSnap.impactOccurred(intensity: 0.9)
+        triggerConchResponse()
     }
 
     private func nextAnswer() -> ConchAnswer {
@@ -542,21 +585,28 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private func triggerConchResponse() {
         let chosen = nextAnswer()
 
-        if introPlayer?.isPlaying == true {
-            introPlayer?.stop()
+        // User pulled during the intro: intro yields to the answer and counts as finished
+        if introState != .finished {
+            haltAndRewind(introPlayer)
+            introState = .finished
         }
-        activeVoicePlayer?.stop()
+        haltAndRewind(activeVoicePlayer)
+        activeVoicePlayer = nil
 
+        var subtitleDuration = chosen.displayDuration
         if let voice = preloadedVoices[chosen.soundName] {
-            if bgPlayer?.isPlaying == false {
-                bgPlayer?.volume = duckedBgVolume
-                bgPlayer?.play()
-            } else {
-                bgPlayer?.setVolume(duckedBgVolume, fadeDuration: 0.05)
-            }
+            // Voice FIRST, so nothing (music start / fades) sits in front of the first syllable
             voice.currentTime = 0
             voice.play()
             activeVoicePlayer = voice
+            if let bg = bgPlayer, bg.isPlaying {
+                bg.setVolume(duckedBgVolume, fadeDuration: 0.05)
+            } else {
+                startBackgroundMusic(volume: duckedBgVolume)
+            }
+            // Subtitle stays until the voice has really finished (old fixed values ended
+            // ~0.07s early on "no" / "no_sharp")
+            subtitleDuration = max(chosen.displayDuration, voice.duration + 0.08)
         }
 
         // Pulse sound-wave ripples next to the hole
@@ -597,7 +647,7 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
             self.answerView.transform = .identity
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + chosen.displayDuration) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + subtitleDuration) { [weak self] in
             guard let self = self, self.answerToken == token else { return }
             UIView.animate(
                 withDuration: 0.34,
