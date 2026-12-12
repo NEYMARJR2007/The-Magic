@@ -72,8 +72,15 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private var activeVoicePlayer: AVAudioPlayer?
     private var preloadedVoices: [String: AVAudioPlayer] = [:]
 
-    private let normalBgVolume: Float = 0.36
-    private let duckedBgVolume: Float = 0.13
+    // v21: measured in the reference — the music plays at the file's full level and is NOT
+    // lowered while the conch talks (gain stayed 1.0 through every answer).
+    private let normalBgVolume: Float = 1.0
+    private let duckedBgVolume: Float = 1.0
+
+    // v21: ratchet "tick" sound that the original plays while the string is being pulled
+    private var ratchetPlayer: AVAudioPlayer?
+    private var lastDragPoint: CGPoint = .zero
+    private var lastDragTime: CFTimeInterval = 0
 
     private let impactSoft = UIImpactFeedbackGenerator(style: .light)
     private let impactSnap = UIImpactFeedbackGenerator(style: .medium)
@@ -178,6 +185,12 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         }
 
         if let introURL = Bundle.main.url(forResource: "spongebob_intro", withExtension: "m4a") {
+            if let rURL = Bundle.main.url(forResource: "drag_ratchet", withExtension: "wav") {
+                ratchetPlayer = try? AVAudioPlayer(contentsOf: rURL)
+                ratchetPlayer?.numberOfLoops = -1
+                ratchetPlayer?.volume = 0.0
+                ratchetPlayer?.prepareToPlay()
+            }
             introPlayer = try? AVAudioPlayer(contentsOf: introURL)
             introPlayer?.delegate = self
             introPlayer?.volume = 1.0
@@ -286,6 +299,7 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         activeVoicePlayer = nil
         bgPlayer?.pause()
         hideCurrentAnswerImmediately()
+        stopRatchet()
         if isDraggingRing { isDraggingRing = false }
     }
 
@@ -509,11 +523,14 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         impactSoft.prepare()
         impactSoft.impactOccurred(intensity: 0.65)
         updateDraggedRing(to: p)
+        startRatchet(at: p)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard isDraggingRing, let touch = touches.first else { return }
-        updateDraggedRing(to: touch.location(in: view))
+        let p = touch.location(in: view)
+        updateDraggedRing(to: p)
+        updateRatchet(with: p)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -525,6 +542,34 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         // active; that was a silent "ring snaps back with no answer" case. Only a real exit
         // (app no longer active) is treated as a cancel now.
         finishRingDrag(cancelled: UIApplication.shared.applicationState != .active)
+    }
+
+    private func startRatchet(at p: CGPoint) {
+        lastDragPoint = p
+        lastDragTime = CACurrentMediaTime()
+        guard let r = ratchetPlayer, UIApplication.shared.applicationState == .active else { return }
+        r.volume = 0.0
+        if !r.isPlaying { r.currentTime = 0; r.play() }
+    }
+
+    /// Ticks get louder the faster the string is moving and fade out when the finger rests.
+    private func updateRatchet(with p: CGPoint) {
+        guard let r = ratchetPlayer, r.isPlaying else { return }
+        let now = CACurrentMediaTime()
+        let dt = max(now - lastDragTime, 1.0 / 240.0)
+        let speed = hypot(p.x - lastDragPoint.x, p.y - lastDragPoint.y) / CGFloat(dt) // pt/s
+        lastDragPoint = p
+        lastDragTime = now
+        let target = Float(min(1.0, speed / 900.0))
+        r.setVolume(target, fadeDuration: 0.06)
+    }
+
+    private func stopRatchet() {
+        guard let r = ratchetPlayer else { return }
+        r.pause()
+        r.currentTime = 0
+        r.volume = 0.0
+        r.prepareToPlay()
     }
 
     private func updateDraggedRing(to fingerPoint: CGPoint) {
@@ -559,6 +604,7 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private func finishRingDrag(cancelled: Bool) {
         guard isDraggingRing else { return }
         isDraggingRing = false
+        stopRatchet()
         rippleContainer.transform = .identity
         rippleContainer.alpha = 0.88
         guard !cancelled else { return }
