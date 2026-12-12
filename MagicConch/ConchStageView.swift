@@ -20,7 +20,7 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
 
     private let answers: [ConchAnswer] = [
         ConchAnswer(imageName: "ans_yes", soundName: "yes", yCenterDesign: 1850.0, displayDuration: 1.25),
-        ConchAnswer(imageName: "ans_no", soundName: "no", yCenterDesign: 1850.0, displayDuration: 1.50),
+        ConchAnswer(imageName: "ans_no", soundName: "no", yCenterDesign: 1836.0, displayDuration: 1.50),
         ConchAnswer(imageName: "ans_no_sharp", soundName: "no_sharp", yCenterDesign: 1836.0, displayDuration: 1.45),
         ConchAnswer(imageName: "ans_no_long", soundName: "no_long", yCenterDesign: 1836.0, displayDuration: 1.90),
         ConchAnswer(imageName: "ans_maybe_someday", soundName: "maybe_someday", yCenterDesign: 1838.0, displayDuration: 1.50),
@@ -48,7 +48,9 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
     private let restRingBaseDesign = CGPoint(x: 572.0, y: 972.0)
     private let ringDiameterDesign: CGFloat = 104.0
     private let ringEdgeRadiusDesign: CGFloat = 43.0
-    private let maxPullRadiusDesign: CGFloat = 335.0
+    // v20: reference video — the string stretches almost to the screen edges (title / grass)
+    private let maxPullRadiusDesign: CGFloat = 1250.0
+    private let ripplePullRefDesign: CGFloat = 420.0
     private let restingRingAngle: CGFloat = -0.30
 
     private var currentBobOffsetY: CGFloat = 0.0
@@ -135,7 +137,9 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         stringOverlayView.layer.addSublayer(stringOutlineLayer)
 
         stringFillLayer.fillColor = UIColor.clear.cgColor
-        stringFillLayer.strokeColor = UIColor(red: 0.94, green: 0.73, blue: 0.78, alpha: 1.0).cgColor
+        // v20: reference = one solid light-pink stroke, no dark outline (measured rgb 240,197,205)
+        stringOutlineLayer.isHidden = true
+        stringFillLayer.strokeColor = UIColor(red: 240.0/255.0, green: 197.0/255.0, blue: 205.0/255.0, alpha: 1.0).cgColor
         stringFillLayer.lineCap = .round
         stringOverlayView.layer.addSublayer(stringFillLayer)
 
@@ -400,7 +404,7 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         CATransaction.setDisableActions(true)
         stringOutlineLayer.lineWidth = 15.0 * m.scale
         stringOutlineLayer.path = linePath.cgPath
-        stringFillLayer.lineWidth = 9.5 * m.scale
+        stringFillLayer.lineWidth = 18.0 * m.scale // measured ~18 design px in the reference
         stringFillLayer.path = linePath.cgPath
         CATransaction.commit()
 
@@ -439,15 +443,16 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
 
         // v19: sound-wave arcs pulse while the ring is being pulled (stronger the further it is pulled)
         if isDraggingRing {
-            let pullFrac = min(1.0, hypot(ringOffsetFromRest.x, ringOffsetFromRest.y) / (maxPullRadiusDesign * m.scale))
+            let pullFrac = min(1.0, hypot(ringOffsetFromRest.x, ringOffsetFromRest.y) / (ripplePullRefDesign * m.scale))
             let pulse = 1.0 + (0.06 + 0.16 * pullFrac) * (0.5 + 0.5 * sin(CGFloat(link.timestamp) * 14.0))
             rippleContainer.transform = CGAffineTransform(scaleX: pulse, y: pulse)
             rippleContainer.alpha = 0.88 + 0.12 * pullFrac
         }
 
         if !isDraggingRing {
-            let stiffness: CGFloat = 310.0
-            let damping: CGFloat = 21.5
+            // v20: reference ring snaps home in ~0.2s even from a full-screen pull
+            let stiffness: CGFloat = 520.0
+            let damping: CGFloat = 30.0
 
             let ax = -stiffness * ringOffsetFromRest.x - damping * ringVelocity.x
             let ay = -stiffness * ringOffsetFromRest.y - damping * ringVelocity.y
@@ -536,7 +541,13 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
             dy = (dy / dist) * maxR
         }
 
-        let targetRingCenter = CGPoint(x: anchor.x + dx, y: anchor.y + dy)
+        // v20: keep the whole ring on screen even at a full-screen pull
+        let edge = ringDiameterDesign * 0.5 * m.scale
+        let b = view.bounds
+        let targetRingCenter = CGPoint(
+            x: min(max(anchor.x + dx, b.minX + edge), b.maxX - edge),
+            y: min(max(anchor.y + dy, b.minY + edge), b.maxY - edge)
+        )
         ringOffsetFromRest = CGPoint(x: targetRingCenter.x - rest.x, y: targetRingCenter.y - rest.y)
         let currentPull = hypot(ringOffsetFromRest.x, ringOffsetFromRest.y)
         if currentPull > maxPullDuringDrag {
@@ -659,50 +670,53 @@ final class ConchStageViewController: UIViewController, AVAudioPlayerDelegate {
         }
     }
 
+    // v20: matches the reference — a single column of bubbles leaves the shell's right side,
+    // each bubble grows as it rises and accelerates up past the top of the screen.
     private func spawnBubbleBurst() {
         let m = stageMetrics()
-        let origin = viewPoint(fromDesign: CGPoint(x: 690.0, y: 1120.0))
-        let bubbleCount = 8
+        let origin = viewPoint(fromDesign: CGPoint(x: 800.0, y: 1080.0))
+        let bubbleCount = 14
 
         for i in 0..<bubbleCount {
-            let diameter = CGFloat.random(in: 42.0...96.0) * m.scale
-            let bubble = UIView(frame: CGRect(x: 0, y: 0, width: diameter, height: diameter))
+            let finalDiameter = CGFloat.random(in: 95.0...165.0) * m.scale
+            let bubble = UIView(frame: CGRect(x: 0, y: 0, width: finalDiameter, height: finalDiameter))
             bubble.isUserInteractionEnabled = false
             bubble.center = CGPoint(
-                x: origin.x + CGFloat.random(in: -40.0...160.0) * m.scale,
-                y: origin.y + CGFloat.random(in: -80.0...90.0) * m.scale
+                x: origin.x + CGFloat.random(in: -22.0...22.0) * m.scale,
+                y: origin.y + CGFloat.random(in: -10.0...20.0) * m.scale
             )
-            bubble.layer.cornerRadius = diameter * 0.5
-            bubble.layer.borderWidth = max(1.5, diameter * 0.036)
-            bubble.layer.borderColor = UIColor.white.withAlphaComponent(0.88).cgColor
-            bubble.backgroundColor = UIColor.white.withAlphaComponent(0.18)
+            bubble.layer.cornerRadius = finalDiameter * 0.5
+            bubble.layer.borderWidth = max(1.2, finalDiameter * 0.03)
+            bubble.layer.borderColor = UIColor.white.withAlphaComponent(0.85).cgColor
+            bubble.backgroundColor = UIColor.white.withAlphaComponent(0.14)
 
-            let shine = UIView(
-                frame: CGRect(
-                    x: diameter * 0.20,
-                    y: diameter * 0.20,
-                    width: diameter * 0.22,
-                    height: diameter * 0.14
-                )
-            )
-            shine.layer.cornerRadius = diameter * 0.07
-            shine.backgroundColor = UIColor.white.withAlphaComponent(0.78)
+            let shine = UIView(frame: CGRect(
+                x: finalDiameter * 0.20, y: finalDiameter * 0.18,
+                width: finalDiameter * 0.24, height: finalDiameter * 0.14))
+            shine.layer.cornerRadius = finalDiameter * 0.07
+            shine.backgroundColor = UIColor.white.withAlphaComponent(0.75)
             shine.transform = CGAffineTransform(rotationAngle: -0.55)
             bubble.addSubview(shine)
 
+            // starts tiny, grows to full size while rising
+            bubble.transform = CGAffineTransform(scaleX: 0.18, y: 0.18)
+            bubble.alpha = 0.0
             view.insertSubview(bubble, belowSubview: answerView)
 
-            let targetX = bubble.center.x + CGFloat.random(in: -30.0...30.0) * m.scale
-            let targetY = -90.0
-            let delay = Double(i) * 0.05
+            let delay = 0.05 + Double(i) * 0.045
+            let targetX = bubble.center.x + CGFloat.random(in: 20.0...110.0) * m.scale
+            let targetY = -finalDiameter
 
+            UIView.animate(withDuration: 0.08, delay: delay, options: []) {
+                bubble.alpha = 1.0
+            }
             UIView.animate(
-                withDuration: Double.random(in: 1.50...2.15),
+                withDuration: Double.random(in: 0.95...1.15),
                 delay: delay,
-                options: [.curveEaseOut]
+                options: [.curveEaseIn]
             ) {
                 bubble.center = CGPoint(x: targetX, y: targetY)
-                bubble.alpha = 0.0
+                bubble.transform = .identity
             } completion: { _ in
                 bubble.removeFromSuperview()
             }
